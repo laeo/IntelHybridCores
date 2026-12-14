@@ -100,6 +100,16 @@ DEPS=/folder/with/MacKernelSDK+Lilu.kext bash build.sh
 
 Binaries in [`dist/`](dist), history in [CHANGELOG.md](CHANGELOG.md), internals in [docs/DETAILS.md](docs/DETAILS.md).
 
+## Contributors
+
+Thank you to everyone who tested, reported and fixed:
+
+- [@adjirade](https://github.com/adjirade): signature-resolved kernel offsets and the mode 4 starvation guard (fork).
+- [@lamjiidii1](https://github.com/lamjiidii1): P/E labels without `hw.perflevel1` and `tools/check-layout.py` (fork).
+- [@vikenzo196](https://github.com/vikenzo196): i9-13900H (6P + 8E) report with power numbers and the `ctrsmt=full` note (#1).
+- [@Unreal-3D](https://github.com/Unreal-3D): i7-12700F (8P + 4E) report (#2).
+- [@JasonBournehu](https://github.com/JasonBournehu): found and analysed the early-boot route race fixed in 0.5.1 (#5).
+
 ## License and credits
 
 MIT, © 2026 Rodrigo Lacerda Rangel Santos. Uses [Lilu](https://github.com/acidanthera/Lilu) and

@@ -100,6 +100,16 @@ DEPS=/pasta/com/MacKernelSDK+Lilu.kext bash build.sh
 
 Binários em [`dist/`](dist), histórico no [CHANGELOG.md](CHANGELOG.md), funcionamento interno em [docs/DETALHES.pt-BR.md](docs/DETALHES.pt-BR.md).
 
+## Contribuidores
+
+Obrigado a todos que testaram, relataram e corrigiram:
+
+- [@adjirade](https://github.com/adjirade): offsets do kernel por assinatura e a proteção contra fome do modo 4 (fork).
+- [@lamjiidii1](https://github.com/lamjiidii1): rótulos P/E sem `hw.perflevel1` e o `tools/check-layout.py` (fork).
+- [@vikenzo196](https://github.com/vikenzo196): relato do i9-13900H (6P + 8E) com números de consumo e a nota do `ctrsmt=full` (#1).
+- [@Unreal-3D](https://github.com/Unreal-3D): relato do i7-12700F (8P + 4E) (#2).
+- [@JasonBournehu](https://github.com/JasonBournehu): achou e analisou a corrida no boot corrigida na 0.5.1 (#5).
+
 ## Licença e créditos
 
 MIT, © 2026 Rodrigo Lacerda Rangel Santos. Usa o [Lilu](https://github.com/acidanthera/Lilu) e o

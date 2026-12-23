@@ -127,6 +127,24 @@ LP-E 路径都在 `gLpeMask != 0` 之后：没有 LP-E 在线时（例如启动�
 `-v` 详细启动时，E 优先的后台策略让启动守护进程不落到 LP-E；早期 LP-E 优先策略会让启动日志明显慢于
 `cpus=12`（到 WindowServer 慢约 0.2–0.5 秒），已被上面策略取代。
 
+## 电源来源消息（所有 CPU）
+
+自 0.6.0 起，所有 CPU 的电池/电源切换都改为事件驱动，取代旧的 5 秒电池轮询。kext 在 `IOPMPowerSource` 注册
+general interest（`kIOPMMessageBatteryStatusHasChanged`），在 `IOPMrootDomain` 注册唤醒消息
+（`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`），并以 60 秒 `thread_call` 看门狗兜底。
+有 LP-E 在线时，自动模式默认为电池 `4` / 接电源 `2`，除非显式 `hcmode=` 启动参数固定模式；`hcpower=B,A`
+可覆盖，`hcpower=0`/`off` 或 `sysctl debug.hc_power=0` 可关闭。纯 P/E CPU 默认保持自动关闭。`debug.hc_stat`
+增加 `ev pwr` / `ev wake` 回调计数。macOS 的低电量模式（系统设置 → 电池）尚未同步：它只暴露在用户态
+（`powerd` / `com.apple.system.lowpowermode`），没有内核可见属性或 IOKit 消息。
+
+### 电源来源测试结果（Core Ultra X7 358H，macOS 26.7.3）
+
+| 检查项 | 结果 |
+|---|---|
+| 电池/电源事件 | 拔电 → `power battery -> mode 4`，插电 → `power AC -> mode 2`；`ev pwr` 立即增加 |
+| 唤醒 | `IOPMrootDomain` 消息使 `ev wake` 增加（开机第一分钟为 23） |
+| 低电量模式 | 打开后（`pmset -g` → `lowpowermode 1`）没有出现内核属性或事件，`hc_mode` 仍是 2 |
+
 ## 构建
 
 ```bash

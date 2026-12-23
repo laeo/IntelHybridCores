@@ -172,3 +172,26 @@ resulting label would be "Optimized", not LP-E.
 Notes from testing: a hard freeze while building an iGPU driver left no panic log and was unrelated to CPU scheduling
 (the static `cpus=12` baseline without LP-E was also used for comparison); LP-E cores stay online with normal
 boot-args and disappear with `cpus=12`.
+
+## Power source notifications (all CPUs)
+Battery/AC switching is event-driven for all CPUs since 0.6.0, replacing the old 5 s poll described above. General
+interest on `IOPMPowerSource` (`kIOPMMessageBatteryStatusHasChanged`) and on `IOPMrootDomain`
+(`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`) drive the check, and a 60 s `thread_call` watchdog
+re-reads the source as a fallback; the 5 s `hcpl1` re-apply timer is separate. `debug.hc_stat`'s `ev pwr` / `ev wake`
+counters count callbacks received on those subscriptions (watchdog ticks do not count) and zero with the others.
+
+With LP-E online, battery/AC auto mode defaults to battery `4`, AC `2`. An explicit `hcmode=` boot-arg keeps a fixed
+mode; `hcpower=B,A` overrides, and `hcpower=0`/`off` or `sysctl debug.hc_power=0` disables auto. P/E-only CPUs keep
+the upstream default (auto off).
+
+macOS Low Power Mode (System Settings → Battery) is **not** synchronized. powerd owns it in user space and broadcasts
+the Darwin notification `com.apple.system.lowpowermode` / `com.apple.powerd.lowpowermode.*`; no kernel-visible
+property or IOKit message was found in `IOPMrootDomain`, `sysctl` or the kernel binary when it is enabled. Syncing it
+would need a small user-space helper writing a sysctl/IOKit property to the kext, or polling a private preference.
+
+### Power source test results (Core Ultra X7 358H, macOS 26.7.3 / 25G342, kext 0.6.0)
+| Check | Result |
+|---|---|
+| Battery → AC | `power battery -> mode 4` then `power AC -> mode 2` immediately; `ev pwr` increments |
+| Wake / root-domain messages | `ev wake` increments (23 in the first minute after boot) |
+| Low Power Mode enabled | `pmset -g` → `lowpowermode 1`, no kernel property/message; `debug.hc_mode` stays 2 |

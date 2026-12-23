@@ -172,3 +172,27 @@ seria "Optimized", não LP-E.
 Notas de teste: um travamento total durante a compilação de driver de iGPU não deixou log de panic e não teve relação
 com o escalonamento de CPU (a base estática `cpus=12` sem LP-E também foi usada para comparação); os LP-E ficam online com boot-args normais e
 somem com `cpus=12`.
+
+## Notificações de fonte de energia (todas as CPUs)
+A troca bateria/tomada é orientada a eventos em todas as CPUs desde a 0.6.0, substituindo a antiga sondagem de 5 s
+descrita acima. General interest no `IOPMPowerSource` (`kIOPMMessageBatteryStatusHasChanged`) e no `IOPMrootDomain`
+(`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`) disparam a verificação, e um watchdog `thread_call`
+de 60 s relê a fonte como reserva; o timer de 5 s do `hcpl1` é separado. Os contadores `ev pwr` / `ev wake` do
+`debug.hc_stat` contam callbacks recebidos nessas assinaturas (ticks do watchdog não contam) e zeram com os demais.
+
+Com LP-E online, o modo automático bateria/tomada padrão é bateria `4`, tomada `2`. Um boot-arg `hcmode=` explícito
+mantém um modo fixo; `hcpower=B,A` sobrescreve, e `hcpower=0`/`off` ou `sysctl debug.hc_power=0` desliga o automático.
+CPUs só P/E mantêm o padrão original (automático desligado).
+
+O Modo de Baixo Consumo do macOS (Ajustes do Sistema → Bateria) **não** é sincronizado. O powerd cuida dele no user
+space e difunde a notificação Darwin `com.apple.system.lowpowermode` / `com.apple.powerd.lowpowermode.*`; nenhuma
+propriedade ou mensagem IOKit visível no kernel foi encontrada em `IOPMrootDomain`, `sysctl` ou no binário do kernel
+quando ativado. Sincronizar exigiria um pequeno helper de user space gravando um sysctl/IOKit no kext, ou sondar uma
+preferência privada.
+
+### Resultados de teste da fonte de energia (Core Ultra X7 358H, macOS 26.7.3 / 25G342, kext 0.6.0)
+| Verificação | Resultado |
+|---|---|
+| Bateria → tomada | `power battery -> mode 4` e depois `power AC -> mode 2` na hora; `ev pwr` sobe |
+| Wake / mensagens do root domain | `ev wake` sobe (23 no primeiro minuto após o boot) |
+| Modo de Baixo Consumo ligado | `pmset -g` → `lowpowermode 1`, sem propriedade/mensagem no kernel; `debug.hc_mode` fica 2 |

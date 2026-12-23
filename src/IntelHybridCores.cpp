@@ -50,7 +50,8 @@
 //  SMT-aware mode. Writing any value to debug.hc_stat (e.g. sysctl debug.hc_stat=0) zeroes its counters, to measure one
 //  workload; N > 0 (e.g. sysctl debug.hc_stat=120) also samples how many P/E/LP-E cores are busy, every 10 ms for N
 //  seconds ("occ").
-//  hcpower=bat,ac (e.g. hcpower=5,2): auto-switch mode by power source (battery→4, AC→2).
+//  hcpower=bat,ac (e.g. hcpower=4,2; hcpower=0/off disables): auto-switch mode by power source (battery→4, AC→2).
+//  With LP-E online this is on by default (unless an explicit hcmode boot-arg fixes the mode); P/E-only CPUs default off.
 //  sysctl: debug.hc_mode, debug.hc_stat, debug.hc_perf (0 off, 1 all, 2 not machdep.cpu totals, 3 not hw.physicalcpu; boot-arg hcperf=N), debug.hc_smt (1/0),
 //  debug.hc_power ("bat,ac" to enable, "0" to disable), debug.hc_log.
 //  hcpl1=bat,ac (e.g. hcpl1=55,157 or hcpl1=0,msr): package PL1 in MCHBAR by power source, also on non-hybrid Intel
@@ -72,6 +73,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IONotifier.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
@@ -121,6 +123,7 @@ static volatile int gTput = 0;   // throughput: bulk foreground spreads across a
 // ---- power source auto-mode: batMode on battery, acMode on AC (IOPMPowerSource notification)
 static volatile int gBatMode = 4, gAcMode = 2;
 static bool gPowerAuto = false;
+static volatile uint64_t gEvPwr = 0, gEvWake = 0;   // general-interest callbacks received (power source / root domain)
 static IONotifier *gPwrNotifier = nullptr;
 
 // ---- per-CPU probe (CPUID on every CPU, interrupts off)
@@ -498,6 +501,7 @@ static int statSysctl SYSCTL_HANDLER_ARGS {
 		for (int i = 0; i < 13; i++) gSt[i] = 0;
 		for (int i = 0; i < 3; i++) gSmtSt[i] = 0;
 		for (int i = 0; i < 6; i++) gOcc[i] = 0;
+		gEvPwr = 0; gEvWake = 0;
 		if (secs && gOccTc && gState == 1) {
 			uint64_t end; clock_interval_to_deadline(secs, kSecondScale, &end);
 			gOccEnd = end;
@@ -506,11 +510,11 @@ static int statSysctl SYSCTL_HANDLER_ARGS {
 		return 0;
 	}
 	char s[1024];
-	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx LPE 0x%llx off %s | bg LPE/E/P %llu/%llu/%llu | fg P/E/LPE %llu/%llu/%llu | utility LPE/E/P %llu/%llu/%llu | moved %llu | strict refused %llu swapped %llu boost %llu | smt prim %llu sec-free %llu sec-cont %llu",
+	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx LPE 0x%llx off %s | bg LPE/E/P %llu/%llu/%llu | fg P/E/LPE %llu/%llu/%llu | utility LPE/E/P %llu/%llu/%llu | moved %llu | strict refused %llu swapped %llu boost %llu | ev pwr %llu wake %llu | smt prim %llu sec-free %llu sec-cont %llu",
 	         gState, gStrictOk ? " strict-ok" : "", gSmtAware ? (gSmtOn ? " smt" : " smt-off") : "", gTput ? " tput" : "",
 	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gLpeMask, gOffResolved || gStrictResolved ? "sig" : "tab",
 	         gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[6], gSt[7], gSt[8], gSt[10], gSt[9], gSt[11], gSt[12],
-	         gSmtSt[0], gSmtSt[1], gSmtSt[2]);
+	         (unsigned long long)gEvPwr, (unsigned long long)gEvWake, gSmtSt[0], gSmtSt[1], gSmtSt[2]);
 	if (const uint64_t ns = gOcc[0]; ns && len > 0 && (size_t)len < sizeof(s)) {
 		auto avg = [ns](uint64_t v) { return v * 100 / ns; };   // hundredths of a core
 		const uint64_t p = avg(gOcc[1]), h = avg(gOcc[2]), e = avg(gOcc[3]), l = avg(gOcc[4]), w = gOcc[5] * 100 / ns;
@@ -564,10 +568,13 @@ static int tputSysctl SYSCTL_HANDLER_ARGS {
 	return e;
 }
 SYSCTL_PROC(_debug, OID_AUTO, hc_tput, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, tputSysctl, "I", "");
-// ---- power source: the battery service is published once at boot (the publish notification does NOT fire again on
-// plug/unplug), so it is kept retained and its ExternalConnected is polled every 5 s. The mode is changed only when the
-// source changes (or auto is turned on), so a manual debug.hc_mode stays until the next plug/unplug.
+// ---- power source: IOPMPowerSource publishes once at boot; the mode is driven by its general-interest message
+// (kIOPMMessageBatteryStatusHasChanged, sent from updateStatus when ExternalConnected etc. change) and by
+// kIOMessageSystemHasPoweredOn on IOPMrootDomain after wake. A 60 s watchdog re-reads the source in case a driver
+// misses an event. The mode changes only when the source changes, so a manual debug.hc_mode stays until the next
+// plug/unplug.
 static IOService *gPwrSrc = nullptr;
+static IONotifier *gPwrInterest = nullptr, *gWakeInterest = nullptr;
 static thread_call_t gPwrTc = nullptr;
 static volatile int gLastAC = -1;
 static void pwrCheck() {
@@ -580,9 +587,34 @@ static void pwrCheck() {
 	gMode = fixMode(ac ? gAcMode : gBatMode);
 	hcLog("power %s -> mode %d", ac ? "AC" : "battery", gMode);
 }
-static void pwrTick(thread_call_param_t, thread_call_param_t) {
+static IOReturn pwrInterestHandler(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+	__sync_fetch_and_add(&gEvPwr, 1);
+	if (messageType == kIOPMMessageBatteryStatusHasChanged) pwrCheck();
+	return kIOReturnSuccess;
+}
+static IOReturn wakeInterestHandler(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+	__sync_fetch_and_add(&gEvWake, 1);
+	if (messageType == kIOMessageSystemHasPoweredOn || messageType == kIOMessageSystemWillPowerOn) pwrCheck();
+	return kIOReturnSuccess;
+}
+static void pwrTick(thread_call_param_t, thread_call_param_t) {   // 60 s safety poll; events drive the mode
 	pwrCheck();
-	uint64_t dl; clock_interval_to_deadline(5, kSecondScale, &dl); thread_call_enter_delayed(gPwrTc, dl);
+	uint64_t dl; clock_interval_to_deadline(60, kSecondScale, &dl); thread_call_enter_delayed(gPwrTc, dl);
+}
+static void watchPowerSource() {
+	if (!gPwrSrc) return;
+	if (!gPwrInterest) {
+		gPwrInterest = gPwrSrc->registerInterest(gIOGeneralInterest, pwrInterestHandler, nullptr, nullptr);
+		hcLog("power: interest %s on %s", gPwrInterest ? "registered" : "failed", gPwrSrc->getName());
+	}
+	pwrCheck();
+}
+static void watchWake() {
+	if (gWakeInterest) return;
+	IOPMrootDomain *rd = IOService::getPMRootDomain();
+	if (!rd) { hcLog("power: no IOPMrootDomain for wake interest"); return; }
+	gWakeInterest = rd->registerInterest(gIOGeneralInterest, wakeInterestHandler, nullptr, nullptr);
+	hcLog("power: wake interest %s", gWakeInterest ? "registered" : "failed");
 }
 // power auto-mode: "bat,ac" e.g. "4,2" or "0" to disable
 static int powerSysctl SYSCTL_HANDLER_ARGS {
@@ -761,6 +793,8 @@ static bool pwrSourcePublished(void *, void *, IOService *svc, IONotifier *) {
 	if (!svc || gPwrSrc) return true;
 	svc->retain(); gPwrSrc = svc;
 	hcLog("power: watching %s", svc->getName());
+	watchPowerSource();
+	watchWake();
 	if (gPwrTc) thread_call_enter(gPwrTc);
 	if (gPl1Tc) thread_call_enter(gPl1Tc);
 	return true;
@@ -1127,17 +1161,31 @@ static void hcInstall(KernelPatcher &patcher) {
 	schedInstall(patcher, fn);
 	perfInstall(patcher);
 	labelInstall();
-	// power auto-mode: boot-arg hcpower=bat,ac (e.g. hcpower=4,2) enables auto-switching by power source
+	// power auto-mode: enabled by default (battery mode 4, AC mode 2) when LP-E cores are online, unless an explicit
+	// hcmode boot-arg asks for a fixed mode; hcpower=B,A or hcpower=0/off overrides. Off by default on P/E-only CPUs.
 	char pw[16] {};
+	bool powerGiven = false;
 	if (PE_parse_boot_argn("hcpower", pw, sizeof(pw))) {
 		int pb, pa;
-		if (sscanf(pw, "%d,%d", &pb, &pa) == 2 && pb >= 0 && pb <= 5 && pa >= 0 && pa <= 5) {
-			gBatMode = pb; gAcMode = pa; gPowerAuto = true;
+		if (!strcmp(pw, "0") || !strcmp(pw, "off")) {
+			gPowerAuto = false; powerGiven = true;
+			hcLog("power auto: off (hcpower)");
+		} else if (sscanf(pw, "%d,%d", &pb, &pa) == 2 && pb >= 0 && pb <= 5 && pa >= 0 && pa <= 5) {
+			gBatMode = pb; gAcMode = pa; gPowerAuto = true; powerGiven = true;
 			hcLog("power auto: bat=%d ac=%d", gBatMode, gAcMode);
 		}
 	}
+	int hm = 0;
+	if (!powerGiven && gLpeMask && !PE_parse_boot_argn("hcmode", &hm, sizeof(hm))) {
+		gPowerAuto = true;
+		hcLog("power auto: default on, bat=%d ac=%d", gBatMode, gAcMode);
+	}
 	sysctl_register_oid(&sysctl__debug_hc_power);
-	if (gState == 1 && (gPwrTc = thread_call_allocate(pwrTick, nullptr)) && gPwrSrc) thread_call_enter(gPwrTc);
+	if (gState == 1) {
+		if ((gPwrTc = thread_call_allocate(pwrTick, nullptr)) && gPwrSrc) thread_call_enter(gPwrTc);
+		watchPowerSource();
+		watchWake();
+	}
 }
 
 static const char *bootargOff[] {"-hcoff"};

@@ -127,6 +127,25 @@ With LP-E cores online:
 In verbose boot the E-first background policy keeps boot daemons off LP-E; the earlier LP-E-first policy made boot logs
 visibly slower than `cpus=12` (about 0.2–0.5 s to WindowServer) and was replaced by the policy above.
 
+## Power source notifications (all CPUs)
+
+Battery/AC switching is event-driven for all CPUs since 0.6.0, replacing the old 5 s battery poll. The kext registers
+general interest on `IOPMPowerSource` (`kIOPMMessageBatteryStatusHasChanged`) and on `IOPMrootDomain`
+(`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`), with a 60 s `thread_call` watchdog as a fallback.
+With LP-E online, auto mode defaults to battery `4` / AC `2` unless an explicit `hcmode=` boot-arg fixes the mode;
+`hcpower=B,A` overrides and `hcpower=0`/`off` or `sysctl debug.hc_power=0` disables it. P/E-only CPUs keep auto off by
+default. `debug.hc_stat` adds `ev pwr` / `ev wake` callback counters. macOS Low Power Mode (System Settings → Battery)
+is not synchronized: macOS exposes it only to user space (`powerd` / `com.apple.system.lowpowermode`), with no
+kernel-visible property or IOKit message.
+
+### Power source test results (Core Ultra X7 358H, macOS 26.7.3)
+
+| Check | Result |
+|---|---|
+| Battery/AC events | unplug → `power battery -> mode 4`, plug → `power AC -> mode 2`; `ev pwr` increments immediately |
+| Wake | `ev wake` increments on `IOPMrootDomain` messages (23 in the first minute after boot) |
+| Low Power Mode | enabled (`pmset -g` → `lowpowermode 1`) causes no kernel property or event; `hc_mode` stays 2 |
+
 ## Build
 
 ```bash

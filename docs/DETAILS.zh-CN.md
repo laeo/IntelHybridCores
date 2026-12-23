@@ -243,3 +243,26 @@ kext 克隆 `perflevel1` 节点及其 11 个子节点，设置 `arg1 = 2`，清�
 
 测试备注：编译 iGPU 驱动时曾发生整机硬死机，没有留下 panic 日志，与 CPU 调度无关（也用没有 LP-E 的静态
 `cpus=12` 配置做过对比）；普通启动参数下 LP-E 在线，使用 `cpus=12` 时离线。
+
+## 电源来源消息（所有 CPU）
+自 0.6.0 起，所有 CPU 的电池/电源切换都改为事件驱动，取代上文所述的 5 秒轮询。`IOPMPowerSource` 的 general
+interest（`kIOPMMessageBatteryStatusHasChanged`）和 `IOPMrootDomain` 的唤醒消息（`kIOMessageSystemHasPoweredOn` /
+`kIOMessageSystemWillPowerOn`）触发检查，60 秒 `thread_call` 看门狗重新读取电源作为兜底；`hcpl1` 的 5 秒重新
+应用定时器是独立的。`debug.hc_stat` 中的 `ev pwr` / `ev wake` 统计这两个订阅收到的回调次数（看门狗 tick 不
+计入），并随其他计数器一起清零。
+
+有 LP-E 在线时，电池/电源自动模式默认为电池 `4`、接电源 `2`。显式 `hcmode=` 启动参数会保持固定模式；
+`hcpower=B,A` 可覆盖，`hcpower=0`/`off` 或 `sysctl debug.hc_power=0` 关闭自动切换。纯 P/E CPU 保持上游默认
+（自动关闭）。
+
+macOS 低电量模式（系统设置 → 电池）**尚未同步**。powerd 在用户态管理它并广播 Darwin 通知
+`com.apple.system.lowpowermode` / `com.apple.powerd.lowpowermode.*`；开启时在 `IOPMrootDomain`、`sysctl` 或内核
+二进制中没有找到内核可见属性或 IOKit 消息。同步它需要一个小用户态 helper 向 kext 写 sysctl/IOKit 属性，或轮询
+私有偏好设置。
+
+### 电源来源测试结果（Core Ultra X7 358H，macOS 26.7.3 / 25G342，kext 0.6.0）
+| 检查项 | 结果 |
+|---|---|
+| 电池 → 电源 | 立即出现 `power battery -> mode 4`，随后 `power AC -> mode 2`；`ev pwr` 增加 |
+| 唤醒 / root domain 消息 | `ev wake` 增加（开机第一分钟为 23） |
+| 打开低电量模式 | `pmset -g` → `lowpowermode 1`，没有内核属性/消息；`debug.hc_mode` 仍为 2 |

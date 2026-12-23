@@ -128,6 +128,25 @@ Com LP-E online:
 No boot verboso a política E-first mantém os daemons de boot fora dos LP-E; a política LP-E-first anterior deixava o
 log de boot visivelmente mais lento que `cpus=12` (~0,2–0,5 s até o WindowServer) e foi substituída pela acima.
 
+## Notificações de fonte de energia (todas as CPUs)
+
+A troca bateria/tomada é orientada a eventos em todas as CPUs desde a 0.6.0, substituindo a antiga sondagem de 5 s da
+bateria. O kext registra general interest no `IOPMPowerSource` (`kIOPMMessageBatteryStatusHasChanged`) e no
+`IOPMrootDomain` (`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`), com um watchdog `thread_call` de
+60 s como reserva. Com LP-E online, o modo automático padrão é bateria `4` / tomada `2`, a menos que um boot-arg
+`hcmode=` fixe o modo; `hcpower=B,A` sobrescreve e `hcpower=0`/`off` ou `sysctl debug.hc_power=0` desliga. CPUs só P/E
+mantêm o automático desligado por padrão. `debug.hc_stat` adiciona os contadores de callback `ev pwr` / `ev wake`. O
+Modo de Baixo Consumo do macOS (Ajustes do Sistema → Bateria) não é sincronizado: o macOS só o expõe ao user space
+(`powerd` / `com.apple.system.lowpowermode`), sem propriedade ou mensagem IOKit visível ao kernel.
+
+### Resultados de teste da fonte de energia (Core Ultra X7 358H, macOS 26.7.3)
+
+| Verificação | Resultado |
+|---|---|
+| Eventos bateria/tomada | desplugar → `power battery -> mode 4`, plugar → `power AC -> mode 2`; `ev pwr` sobe na hora |
+| Wake | `ev wake` sobe com mensagens do `IOPMrootDomain` (23 no primeiro minuto de boot) |
+| Modo de Baixo Consumo | ligado (`pmset -g` → `lowpowermode 1`) não gera propriedade nem evento no kernel; `hc_mode` fica em 2 |
+
 ## Compilar
 
 ```bash

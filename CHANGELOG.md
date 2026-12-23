@@ -21,9 +21,14 @@ instructions match byte for byte.
   enabled and makes `hw.nperflevels` return `3` (P "Performance", E "Efficiency", LP-E "Low Power"). Totals sum all
   three levels. Without LP-E, `hw.nperflevels` stays `2` and level 1 covers the E cores. LP-E cores are labelled `'E'` in
   Activity Monitor (its `'M'`/Optimized type is only accepted for Apple `hw.cpufamily` `0xf76c5b1a`).
+- **Event-driven power/AC and wake handling.** General interest on `IOPMPowerSource`
+  (`kIOPMMessageBatteryStatusHasChanged`) switches battery/AC modes, and general interest on `IOPMrootDomain`
+  (`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`) re-checks after wake; a 60 s watchdog is a fallback.
+  With LP-E online, battery/AC auto mode defaults to `4,2` (`hcpower=B,A` overrides, `hcpower=0`/`off` or
+  `debug.hc_power=0` disables; an explicit `hcmode=` boot-arg keeps a fixed mode).
 - `debug.hc_stat` reports the three masks (`P`, `E`, `LPE`), splits `bg`, `fg` and `utility` choices into
-  `LPE/E/P`, `P/E/LPE` and `LPE/E/P`, and the occupancy line adds LP-E busy averages. `tools/cpuuse.c` reads the three
-  masks and prints `P / E / LPE`.
+  `LPE/E/P`, `P/E/LPE` and `LPE/E/P`, adds `ev pwr` / `ev wake` callback counters, and the occupancy line adds LP-E
+  busy averages. `tools/cpuuse.c` reads the three masks and prints `P / E / LPE`.
 - Simplified Chinese documentation: `README.zh-CN.md` and `docs/DETAILS.zh-CN.md`, linked from the English and
   Portuguese docs.
 

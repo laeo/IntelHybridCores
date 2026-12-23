@@ -1,6 +1,6 @@
 # IntelHybridCores
 
-**Núcleos P e E de verdade no macOS Intel (Alder Lake / Raptor Lake)** · [English](README.md)
+**Núcleos P e E de verdade no macOS Intel (Alder Lake / Raptor Lake)** · [English](README.md) · [中文](README.zh-CN.md)
 
 O macOS para Intel nunca rodou num Mac híbrido, então trata todos os núcleos de um Alder Lake ou Raptor Lake como iguais.
 O kernel já carrega, sem uso, quase tudo que o Apple Silicon usa para separar os núcleos; este plugin do
@@ -91,6 +91,42 @@ Conferido no macOS **26.7.2 (25G332)** e **26.7.3 (25G342)** com um i5-13450HX (
 ([#1](https://github.com/rodgod-rr/IntelHybridCores/issues/1)), i7-12700F ([#2](https://github.com/rodgod-rr/IntelHybridCores/issues/2)).
 Em outra versão do macOS os offsets são lidos das assinaturas das instruções; o que não se resolver sem ambiguidade
 fica desligado. Tenha um pendrive de socorro à mão.
+
+## Panther Lake / núcleos LP-E
+
+O Panther Lake adiciona um terceiro tipo de núcleo, os E de baixo consumo (LP-E). O kext os identifica por CPUID
+(tipo Atom sem cache L3: CPUID.1A tipo `0x20` e CPUID.4.3 `EAX == 0`, a mesma regra do Linux e do OpenBSD) e os
+mantém numa faixa `LPE` separada. Todo caminho LP-E fica atrás de `gLpeMask != 0`: sem LP-E online (ex.: boot-arg
+`cpus=12`) o comportamento original de duas faixas P/E não muda.
+
+Com LP-E online:
+
+- `MAINTENANCE` (QoS 1) prefere **LP-E → E → P**; `BACKGROUND`/`UTILITY` normais preferem **E → P → LP-E** (boot e
+  fundo comum ficam nos E); primeiro plano prefere **P → E → LP-E**. Modos de baixo consumo 4/5 preferem LP-E primeiro
+  (modo 4: fundo só em classe E; modo 5: só LP-E; modo 5 cai para 4 sem LP-E).
+- `hw.nperflevels` é `3`: `hw.perflevel0` Performance (P), `hw.perflevel1` Efficiency (E), `hw.perflevel2` Low Power
+  (LP-E). O kernel registra estaticamente só dois nós de perflevel; o kext cria `perflevel2` com LP-E online. O
+  Monitor de Atividade rotula LP-E como Efficiency (`E`); o terceiro tipo `M`/Optimized só é aceito para
+  `hw.cpufamily` Apple `0xf76c5b1a`.
+- P+E e LP-E podem estar em psets separados; as escolhas de `choose_processor_smt` são filtradas pelo pset do
+  processador devolvido e o `choose_starting_pset` é guiado por classe (tempo real e affinity sets explícitos não são
+  tocados).
+- `debug.hc_stat` mostra `LPE`, contadores separados `bg`/`fg`/`utility` e ocupação LP-E; `tools/cpuuse.c` imprime
+  `P / E / LPE`.
+
+### Resultados no Panther Lake (Core Ultra X7 358H, macOS 26.7.3)
+
+4P + 8E + 4LP-E, 16 CPUs lógicas, todas online (`P 0xf E 0xff0 LPE 0xf000`), `hw.nperflevels=3`,
+`hw.perflevel0/1/2.physicalcpu = 4 / 8 / 4`:
+
+| Verificação | Resultado |
+|---|---|
+| `hc_selftest` / `hc_stat` | `ok state 1 strict-ok`, `pset steering`, `perflevel2` registrado (23 nós + perflevel2) |
+| Amostra ociosa de 8 s, modo 2 (tomada) | escolhas de primeiro plano `P/E/LPE = 12280/2234/311` (83% / 15% / 2%); fundo `LPE/E/P = 30/628/45` (~89% E); ocupação `P 0.72/4`, `E 0.14/8`, `LPE 0.02/4` |
+| Carga total (`rustc`, ~14 núcleos) | 16 CPUs entre 91–99% (`P 373%/400%`, `E 745%/800%`, `LPE 396%/400%`); primeiro plano transborda P/E com ~6% LP-E |
+
+No boot verboso a política E-first mantém os daemons de boot fora dos LP-E; a política LP-E-first anterior deixava o
+log de boot visivelmente mais lento que `cpus=12` (~0,2–0,5 s até o WindowServer) e foi substituída pela acima.
 
 ## Compilar
 

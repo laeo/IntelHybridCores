@@ -1,29 +1,42 @@
-//  IntelHybridCores: P-core / E-core awareness for macOS on Intel hybrid CPUs (Alder Lake, Raptor Lake).
+//  IntelHybridCores: P-core / E-core / LP-E-core awareness for macOS on Intel hybrid CPUs (Alder Lake, Raptor Lake,
+//  Panther Lake and other tile-based parts with Low-Power E-cores).
 //  Copyright (c) 2026 Rodrigo Lacerda Rangel Santos. MIT License (see LICENSE).
 //
-//  The Intel build of XNU never shipped on a hybrid Mac, so it treats every CPU of an Alder/Raptor Lake chip as equal.
-//  It already contains, unused, most of what Apple Silicon uses to tell cores apart; this Lilu plugin fills it in:
+//  The Intel build of XNU never shipped on a hybrid Mac, so it treats every CPU of an Alder/Raptor/Panther Lake chip as
+//  equal. It already contains, unused, most of what Apple Silicon uses to tell cores apart; this Lilu plugin fills it in:
 //
 //  1. Scheduling by QoS (like Apple Silicon / Linux ITMT). choose_processor_smt (sched_prim.c) already honours two
 //     per-pset masks that only the ARM performance controller writes (zero on Intel):
 //       perfcontrol_cpu_preferred_bitmask  idle CPUs in this mask are tried first
 //       perfcontrol_cpu_migration_bitmask  CPUs to avoid (including the thread's last-CPU hint)
 //     The hook fills both from the thread's effective QoS, calls the original and clears them (pset lock is held).
+//     Three core tiers are kept apart when LP-E cores are online: P (CPUID.1A 0x40), E (0x20 with an L3 cache) and
+//     LP-E (0x20 with no L3 cache, the low-power island). All LP-E logic is branched on gLpeMask != 0; without LP-E the
+//     upstream two-tier masks and perflevel layout are used unchanged. With LP-E: MAINTENANCE always prefers
+//     LP-E, then E, then P; normal background/utility prefers E, then P, then LP-E; foreground prefers P, then E, then
+//     LP-E. Low-power modes 4/5 move all efficiency work back to LP-E first (see the modes below).
 //     Strict mode (4) also hooks the dualq scheduler's choose_thread (a P-core does not take a background thread from
 //     the shared run queue: returns THREAD_NULL with must_idle, the exit the kernel itself uses for NO_SMT threads) and
-//     thread_avoid_processor (a background thread running on a P-core is moved off).
-//  2. hw.nperflevels = 2 and hw.perflevel0/1.* ("Performance" / "Efficiency"). kern_mib.c registers both nodes, but LTO
+//     thread_avoid_processor (a background thread running on a P-core is moved off). Mode 5 extends strict to LP-E
+//     only: background threads are refused/moved off both P and E cores.
+//  2. hw.nperflevels = 2 (or 3 with LP-E online: level 2 "Low Power" is added by this kext) and
+//     hw.perflevel0/1(/2).* ("Performance" / "Efficiency" / "Low Power"). kern_mib.c registers both nodes, but LTO
 //     folded the single-type x86 machine functions into sysctl_hw_generic, so the oid_handler of those nodes is replaced
-//     (the nodes live in __DATA_CONST: written with Lilu's kernel write enabled).
+//     (the nodes live in __DATA_CONST: written with Lilu's kernel write enabled). The kernel statically has only the two
+//     perflevel0/1 nodes; when LP-E is online a perflevel2 node and its children are cloned and registered under hw.
+//     Activity Monitor has no usable third label on Intel, so LP-E cores are labelled E there.
 //  3. Activity Monitor labels (CPU History: "Core N - Performance/Efficiency"): it reads IODeviceTree "cpus" children
 //     "cluster-type" ("P"/"E") and "logical-cpu-id", sorting all children by the id. The children here are the ACPI
 //     processors (unit address = x2APIC id); unused ACPI processors get ids 64+ so they sort last.
 //
-//  Modes (boot-arg hcmode=N, default 2; sysctl debug.hc_mode at runtime):
-//    0 off   1 background/maintenance prefer E   2 = 1 + everything else prefers P (background on a P-core moves to an
-//    idle E-core)   3 = 2 + utility prefers E   4 = 3 + background STRICTLY on E (as on Apple Silicon)
-//  Real-time threads are never touched. A background thread promoted above priority 20 (holding a lock someone waits
-//  for) escapes strict mode to avoid priority inversion.
+//  Modes (boot-arg hcmode=N, default 2; sysctl debug.hc_mode at runtime). Without LP-E the upstream order applies:
+//  class 1 (background/maintenance/utility) prefers E -> P, foreground prefers P -> E. With LP-E:
+//    0 off   1 MAINTENANCE prefers LP-E -> E -> P; other background prefers E -> P -> LP-E   2 = 1 + everything else
+//    prefers P -> E -> LP-E (background on a P-core moves to an idle E-class core)   3 = 2 + utility prefers
+//    E -> P -> LP-E   4 = 3 + low-power mode: all class 1 prefers LP-E -> E -> P and background is STRICTLY on
+//    E-class cores (E + LP-E)   5 = 4 + background only on LP-E (needs LP-E; falls back to 4 when there is none).
+//    Real-time threads are never touched. A background thread promoted above priority 20 (holding a lock someone waits
+//    for) escapes strict mode to avoid priority inversion.
 //
 //  SMT awareness (P-cores with HyperThreading): when choosing a CPU for foreground work, P-core secondaries whose
 //  sibling is busy are deprioritized (added to the migration mask). This avoids placing two foreground threads on the
@@ -33,16 +46,17 @@
 //  Boot-args: -hcoff (plugin off), -hcschedoff (no scheduler hooks), -hcperfoff (no hw.perflevel / labels),
 //  -hcsmtoff (no SMT-aware foreground scheduling on P-cores with HyperThreading).
 //  -hctput (throughput, off by default; sysctl debug.hc_tput=1/0): foreground takes idle P-primaries, then E-cores, then
-//  P HT-siblings, so heavily threaded batch work (compiles, renders) uses every physical core. Needs SMT-aware mode.
-//  Writing any value to debug.hc_stat (e.g. sysctl debug.hc_stat=0) zeroes its counters, to measure one workload;
-//  N > 0 (e.g. sysctl debug.hc_stat=120) also samples how many P/E cores are busy, every 10 ms for N seconds ("occ").
-//  hcpower=bat,ac (e.g. hcpower=4,2): auto-switch mode by power source (battery→4, AC→2).
+//  LP-E-cores, then P HT-siblings, so heavily threaded batch work (compiles, renders) uses every physical core. Needs
+//  SMT-aware mode. Writing any value to debug.hc_stat (e.g. sysctl debug.hc_stat=0) zeroes its counters, to measure one
+//  workload; N > 0 (e.g. sysctl debug.hc_stat=120) also samples how many P/E/LP-E cores are busy, every 10 ms for N
+//  seconds ("occ").
+//  hcpower=bat,ac (e.g. hcpower=5,2): auto-switch mode by power source (battery→4, AC→2).
 //  sysctl: debug.hc_mode, debug.hc_stat, debug.hc_perf (0 off, 1 all, 2 not machdep.cpu totals, 3 not hw.physicalcpu; boot-arg hcperf=N), debug.hc_smt (1/0),
 //  debug.hc_power ("bat,ac" to enable, "0" to disable), debug.hc_log.
 //  hcpl1=bat,ac (e.g. hcpl1=55,157 or hcpl1=0,msr): package PL1 in MCHBAR by power source, also on non-hybrid Intel
 //  CPUs; off by default. sysctl debug.hc_pl1 (root), debug.hc_pl1_info. See "package PL1" below.
 //
-//  hcboost=N (mode 4, off by default; sysctl debug.hc_boost): starvation guard. If strict mode refuses or moves background
+//  hcboost=N (modes 4/5, off by default; sysctl debug.hc_boost): starvation guard. If strict mode refuses or moves background
 //  threads more than N times in a 100 ms window, it stops being strict until the window ends (a background thread holding
 //  a lock that foreground waits on gets a P-core). debug.hc_stat "boost" counts the relaxed decisions.
 //
@@ -87,15 +101,16 @@ static constexpr int kQosPolicy = 0x35;     // TASK_POLICY_QOS (policy_internal.
 static constexpr int kRtPri = 97;           // BASEPRI_RTQUEUES
 static constexpr int kStrictMaxPri = 20;    // background/maintenance base priority is 4; above 20 = promoted
 
-static mach_vm_address_t gChOrg = 0, gCtOrg = 0, gAvOrg = 0;
+static mach_vm_address_t gChOrg = 0, gCtOrg = 0, gAvOrg = 0, gStOrg = 0;
+static uint32_t kThAffinityOff = 0x570;   // thread->affinity_set, resolved from choose_starting_pset
 static int (*gQos)(void *thread, int flavor) = nullptr;
 static void **gProcArray = nullptr;
 static int (*gCpuNumber)() = nullptr;
 static volatile int gMode = 0;   // hooks pass through (mode 0) until schedInstall() publishes the boot mode
-static uint64_t gPMask = 0, gEMask = 0;
+static uint64_t gPMask = 0, gEMask = 0, gLpeMask = 0;   // E = Atom with L3 (compute tile), LP-E = Atom without L3
 static uint32_t gState = 0;     // 1 ok, 2 symbols, 3 kernel layout differs, 4 not hybrid / CPU types, 5 route, 6 E not primary, 7 offsets unresolved
 static bool gStrictOk = false;
-static uint64_t gSt[10] {};     // bg E/P, fg P/E, utility E/P, refused (mode 4), moved (mode 4; modes 2/3 to an idle E), swapped (mode 4), boost relaxed
+static uint64_t gSt[13] {};     // bg LPE/E/P, fg P/E/LPE, utility LPE/E/P, refused (strict), moved (strict; modes 2/3 to idle E-class), swapped (strict), boost relaxed
 static uint64_t gSmtSt[3] {};   // fg: P-prim, P-sec (free sibling), P-sec (contended)
 static uint64_t gPPrimMask = 0, gPSecMask = 0;
 static uint8_t gSib[64] {};      // HT sibling (same CPUID core id) of each P-secondary
@@ -109,7 +124,7 @@ static bool gPowerAuto = false;
 static IONotifier *gPwrNotifier = nullptr;
 
 // ---- per-CPU probe (CPUID on every CPU, interrupts off)
-static uint8_t gCoreType[64] {};
+static uint8_t gCoreType[64] {}, gHasL3[64] {};
 static uint32_t gApic[64] {}, gCoreId[64] {}, gL2Id[64] {}, gCache[64][4] {};   // L1i, L1d, L2, L3 bytes
 static inline void cpuidx(uint32_t l, uint32_t s, uint32_t &a, uint32_t &b, uint32_t &c, uint32_t &d) {
 	asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s));
@@ -120,9 +135,10 @@ static void hcProbe(void *) {
 	if (n < 0 || n >= 64) return;
 	uint32_t a, b, c, d;
 	cpuidx(0x1a, 0, a, b, c, d);
-	gCoreType[n] = (uint8_t)(a >> 24);            // 0x40 Core (P), 0x20 Atom (E)
+	gCoreType[n] = (uint8_t)(a >> 24);            // 0x40 Core (P), 0x20 Atom (E or LP-E)
 	cpuidx(0xb, 0, a, b, c, d);
 	gApic[n] = d; gCoreId[n] = d >> (a & 0x1f);   // x2APIC, physical core id
+	gHasL3[n] = 0;
 	for (uint32_t i = 0; i < 8; i++) {
 		cpuidx(4, i, a, b, c, d);
 		const uint32_t type = a & 0x1f, level = (a >> 5) & 7;
@@ -130,14 +146,39 @@ static void hcProbe(void *) {
 		const uint32_t size = ((b >> 22) + 1) * (((b >> 12) & 0x3ff) + 1) * ((b & 0xfff) + 1) * (c + 1);
 		if (level == 1) gCache[n][type == 2 ? 0 : 1] = size;
 		else if (level == 2) { gCache[n][2] = size; gL2Id[n] = gApic[n] >> shiftFor(((a >> 14) & 0xfff) + 1); }
-		else if (level == 3) gCache[n][3] = size;
+		else if (level == 3) { gCache[n][3] = size; gHasL3[n] = 1; }   // LP-E has no L3 (CPUID.4.3 EAX == 0)
 	}
 }
 
 template <typename T> static inline T fld(void *p, uint32_t off) { return *reinterpret_cast<volatile T *>((uint8_t *)p + off); }
-static inline bool isPCpu(void *proc) { const uint32_t id = fld<uint32_t>(proc, kCpuIdOff); return id < 64 && ((gPMask >> id) & 1); }
+static inline bool isInMask(uint64_t m, uint32_t id) { return id < 64 && ((m >> id) & 1); }
+static inline uint32_t cpuIdOf(void *proc) { return fld<uint32_t>(proc, kCpuIdOff); }
+static inline uint64_t effMask() { return gEMask | gLpeMask; }
+static void *psetOfMask(uint64_t mask) {
+	if (!mask || !gProcArray) return nullptr;
+	void *p = gProcArray[__builtin_ctzll(mask)];
+	return p ? fld<void *>(p, kProcPset) : nullptr;
+}
+static void *idleCpuIn(uint64_t mask, void *pset) {
+	for (uint64_t m = mask; m; m &= m - 1) {
+		void *p = gProcArray[__builtin_ctzll(m)];
+		if (p && fld<void *>(p, kProcPset) == pset && fld<int>(p, kProcState) == 4) return p;   // PROCESSOR_IDLE
+	}
+	return nullptr;
+}
+static inline int fixMode(int m) {
+	m = m < 0 ? 0 : m > 5 ? 5 : m;
+	if (m == 5 && !gLpeMask) m = 4;      // no LP-E: mode 5 degrades to mode 4
+	if (m >= 4 && !gStrictOk) m = 3;      // modes 4/5 need the strict hooks
+	return m;
+}
+// cores allowed to take background threads in the strict modes: E-class in mode 4, LP-E only in mode 5
+static inline uint64_t strictMask() { return gMode >= 5 ? gLpeMask : effMask(); }
 
-// thread class in the current mode: 1 wants E, 2 wants P, 0 no rule
+// thread class in the current mode: 1 wants efficiency (E/LP-E), 2 wants P, 0 no rule.
+// With LP-E online, QoS 1 (MAINTENANCE) is special-cased in the hooks: it always prefers LP-E; BACKGROUND and UTILITY
+// prefer E -> P -> LP-E in normal modes and LP-E first only in the low-power modes 4/5. Without LP-E, cls 1 keeps the
+// upstream behaviour (prefer E -> P).
 static inline int hcClass(int qos, int mode) {
 	switch (qos) {
 	case 1: case 2: return 1;                                     // MAINTENANCE, BACKGROUND
@@ -151,13 +192,14 @@ static inline bool strictBg(void *th) {
 	const int q = gQos(th, kQosPolicy);
 	return q == 1 || q == 2;
 }
-static void *bestECpu() {   // idle E-core first, else the one running the lowest priority
+static void *bestEffCpu(uint64_t mask, void *pset) {   // idle first (LP-E before E), else the one running the lowest priority
+	if (void *p = idleCpuIn(gLpeMask & mask, pset)) return p;
+	if (void *p = idleCpuIn(gEMask & mask, pset)) return p;
 	void *best = nullptr; int bestPri = 1 << 30;
-	for (uint64_t m = gEMask; m; m &= m - 1) {
+	for (uint64_t m = mask; m; m &= m - 1) {
 		void *p = gProcArray[__builtin_ctzll(m)];
-		if (!p) continue;
+		if (!p || fld<void *>(p, kProcPset) != pset) continue;
 		const int st = fld<int>(p, kProcState);
-		if (st == 4) return p;                 // PROCESSOR_IDLE
 		if (st != 5 && st != 6) continue;      // DISPATCHING, RUNNING
 		const int pri = fld<int>(p, kProcCurPri);
 		if (pri < bestPri) { bestPri = pri; best = p; }
@@ -165,7 +207,7 @@ static void *bestECpu() {   // idle E-core first, else the one running the lowes
 	return best;
 }
 
-// ---- starvation guard (mode 4, opt-in hcboost=N): a background thread holding a lock a foreground thread waits for
+// ---- starvation guard (modes 4/5, opt-in hcboost=N): a background thread holding a lock a foreground thread waits for
 // can be kept off the P-cores while the foreground thread spins. Strict refusals/moves are counted in a 100 ms window;
 // above N, strict mode relaxes until the window ends (mode-3 behaviour), then resumes. Only choose_thread refusals and
 // avoid moves count: choose_processor runs for every decision and would saturate the window.
@@ -183,12 +225,35 @@ static inline void boostCount(uint64_t now) {
 static inline bool boostAllow() {
 	if (!gBoostThresh) return true;
 	const uint64_t now = hcNowNs();
-	if (boostRelaxed(now)) { __sync_fetch_and_add(&gSt[9], 1); return false; }
+	if (boostRelaxed(now)) { __sync_fetch_and_add(&gSt[12], 1); return false; }
 	boostCount(now);
 	return true;
 }
 
 // ---- hooks
+// choose_starting_pset(node, thread, &processor_hint): with one pset per LLC cache, a thread keeps starting from its last
+// processor's pset, so a foreground thread that once spilled to the LP-E pset would stay there while P cores are idle
+// (and background would stick to P+E). Pick the starting pset by class instead; choose_processor_smt still scans every
+// pset when the preferred one has no candidate. Respect explicit affinity sets and never touch realtime threads.
+static void *stHook(void *node, void *thread, void **hint) {
+	void *pset = FunctionCast(stHook, gStOrg)(node, thread, hint);
+	const int mode = gMode;
+	if (mode <= 0 || !gLpeMask || fld<int16_t>(thread, kSchedPriOff) >= kRtPri || fld<void *>(thread, kThAffinityOff))
+		return pset;
+	const int qos = gQos(thread, kQosPolicy), cls = hcClass(qos, mode);
+	if (!cls) return pset;
+	// LP-E present: MAINTENANCE (qos 1) always starts in the LP-E pset; other class 1 work starts in the E pset
+	// (E -> P -> LP-E) in normal modes and in the LP-E pset in the low-power modes 4/5; foreground starts at P.
+	void *target;
+	if (cls == 2) target = psetOfMask(gPMask);
+	else if (qos == 1 || mode >= 4) target = psetOfMask(gLpeMask);
+	else target = psetOfMask(gEMask ? gEMask : gPMask);
+	if (target && target != pset) {
+		if (hint && *hint && fld<void *>(*hint, kProcPset) != target) *hint = nullptr;
+		pset = target;
+	}
+	return pset;
+}
 static void *chHook(void *pset, void *processor, void *thread, void *options) {   // choose_processor_smt
 	const int mode = gMode;
 	if (mode <= 0 || fld<int16_t>(thread, kSchedPriOff) >= kRtPri) return FunctionCast(chHook, gChOrg)(pset, processor, thread, options);
@@ -196,18 +261,26 @@ static void *chHook(void *pset, void *processor, void *thread, void *options) { 
 	if (!cls) return FunctionCast(chHook, gChOrg)(pset, processor, thread, options);
 	auto pref = reinterpret_cast<volatile uint64_t *>((uint8_t *)pset + kPrefOff);
 	auto mig = reinterpret_cast<volatile uint64_t *>((uint8_t *)pset + kMigOff);
+	uint64_t fgP = 0;   // uncontended-P mask for the foreground post-check when LP-E is present
+	const bool lpeFirst = gLpeMask && cls == 1 && (qos == 1 || mode >= 4);   // MAINTENANCE, or low-power modes 4/5
 	if (cls == 1) {
-		*pref = gEMask;
-		*mig = gPMask;
+		if (lpeFirst) {
+			*pref = gLpeMask; *mig = gPMask | gEMask;   // LP-E > E > P (also drops an idle-E hint when LP-E is idle)
+		} else if (gLpeMask) {
+			*pref = gEMask; *mig = gLpeMask;            // normal background/utility: E > P > LP-E
+		} else {
+			*pref = gEMask; *mig = gPMask;              // upstream two-tier behaviour
+		}
 	} else if (gTput && gSmtAware && gSmtOn) {
-		// throughput: P-primaries first (preferred), then E-cores (neither preferred nor avoided), and only then P HT
-		// siblings (avoided). Heavily threaded batch work (compiles, renders) uses every physical core, since a real
-		// E-core beats a P-core HT sibling that shares execution, while a lone thread still gets an idle P-core.
+		// throughput: P-primaries first (preferred), then E-cores and LP-E (neither preferred nor avoided), and only
+		// then P HT siblings (avoided). Heavily threaded batch work (compiles, renders) uses every physical core, since
+		// a real E/LP-E core beats a P-core HT sibling that shares execution, while a lone thread still gets a P-core.
 		*pref = gPPrimMask;
 		*mig = gPSecMask;
+		fgP = gPPrimMask;
 	} else if (gSmtAware && gSmtOn) {
-		// SMT-aware foreground: prefer all P, avoid E + P-secondaries whose sibling is busy (contended HT)
-		uint64_t avoid = gEMask;
+		// SMT-aware foreground: prefer all P, avoid E-class + P-secondaries whose sibling is busy (contended HT)
+		uint64_t avoid = effMask();
 		for (uint64_t m = gPSecMask; m; m &= m - 1) {
 			const uint32_t s = (uint32_t)__builtin_ctzll(m);
 			void *sp = gProcArray[s];
@@ -217,19 +290,54 @@ static void *chHook(void *pset, void *processor, void *thread, void *options) { 
 		}
 		*pref = gPMask & ~avoid;   // contended P-secondaries leave the preferred set too
 		*mig = avoid;
+		fgP = *pref;
 	} else {
 		*pref = gPMask;
-		*mig = gEMask;
+		*mig = effMask();
+		fgP = gPMask;
 	}
 	void *r = FunctionCast(chHook, gChOrg)(pset, processor, thread, options);
 	*pref = 0; *mig = 0;
-	if (r && mode >= 4 && gStrictOk && cls == 1 && qos != 3 && isPCpu(r) && strictBg(thread) && !(gBoostThresh && boostRelaxed(hcNowNs())))
-		if (void *e = bestECpu()) { r = e; gSt[8]++; }
+	if (r && gLpeMask) {
+		// The kernel's last-CPU hint fast path only looks at the migration mask, so enforce the tier order among the
+		// idle CPUs here. class 1: LP-E > E > P for MAINTENANCE / low-power modes, E > P > LP-E otherwise;
+		// class 2: P > E > LP-E (contended P HT siblings last).
+		// choose_processor_smt() scans all psets and returns with the *returned* processor's pset locked (it can differ
+		// from the starting pset), so candidates must share r's pset: its lock is the one held here, and returning a
+		// processor from another pset makes thread_setrun unlock the wrong pset ticket lock.
+		void *rpset = fld<void *>(r, kProcPset);
+		const uint32_t id = cpuIdOf(r);
+		void *b = nullptr;
+		if (cls == 1) {
+			if (lpeFirst) {
+				if (!isInMask(gLpeMask, id)) b = idleCpuIn(gLpeMask, rpset);
+				if (!b && isInMask(gPMask, id)) b = idleCpuIn(gEMask, rpset);
+			} else {
+				const int rank = isInMask(gEMask, id) ? 0 : isInMask(gPMask, id) ? 1 : isInMask(gLpeMask, id) ? 2 : 3;
+				if (rank > 0) b = idleCpuIn(gEMask, rpset);
+				if (!b && rank > 1) b = idleCpuIn(gPMask, rpset);
+				if (!b && rank > 2) b = idleCpuIn(gLpeMask, rpset);
+			}
+		} else {
+			const int rank = isInMask(fgP, id) ? 0 : isInMask(gEMask, id) ? 1 : isInMask(gLpeMask, id) ? 2 : 3;
+			if (rank > 0) b = idleCpuIn(fgP, rpset);
+			if (!b && rank > 1) b = idleCpuIn(gEMask, rpset);
+			if (!b && rank > 2) b = idleCpuIn(gLpeMask, rpset);
+		}
+		if (b) r = b;
+	}
+	if (r && mode >= 4 && gStrictOk && cls == 1 && qos != 3 && strictBg(thread) && !(gBoostThresh && boostRelaxed(hcNowNs()))) {
+		const uint64_t allow = strictMask();
+		if (!isInMask(allow, cpuIdOf(r)))
+			if (void *e = bestEffCpu(allow, fld<void *>(r, kProcPset))) { r = e; gSt[11]++; }
+	}
 	if (r) {
-		const uint32_t id = fld<uint32_t>(r, kCpuIdOff);
-		const bool isE = id < 64 && ((gEMask >> id) & 1);
-		gSt[(cls == 2 ? 2 : qos == 3 ? 4 : 0) + (cls == 2 ? isE : !isE)]++;
-		if (cls == 2 && gSmtAware && gSmtOn && !isE && id < 64) {
+		const uint32_t id = cpuIdOf(r);
+		const bool p = isInMask(gPMask, id), lpe = isInMask(gLpeMask, id);
+		if (cls == 2) gSt[3 + (p ? 0 : lpe ? 2 : 1)]++;
+		else if (qos == 3) gSt[6 + (lpe ? 0 : p ? 2 : 1)]++;
+		else gSt[0 + (lpe ? 0 : p ? 2 : 1)]++;
+		if (cls == 2 && gSmtAware && gSmtOn && p) {
 			if ((gPPrimMask >> id) & 1) gSmtSt[0]++;
 			else {
 				void *pr = gProcArray[gSib[id]];
@@ -241,14 +349,14 @@ static void *chHook(void *pset, void *processor, void *thread, void *options) { 
 }
 // sched_dualq_choose_thread(processor, priority): thread_select passes only rdi/esi (the original ignores the rest)
 static void *ctHook(void *processor, int priority, void *prev, int reason) {
-	if (gMode >= 4 && isPCpu(processor) && fld<int>(processor, kProcBoundRq + kRqCount) == 0) {
+	if (gMode >= 4 && !isInMask(strictMask(), cpuIdOf(processor)) && fld<int>(processor, kProcBoundRq + kRqCount) == 0) {
 		uint8_t *rq = fld<uint8_t *>(processor, kProcPset) + kPsetMainRq;
 		const int hq = fld<int>(rq, kRqHighq);
 		if (fld<int>(rq, kRqCount) > 0 && hq >= priority && hq >= 0 && hq < 128) {
 			void *head = fld<void *>(rq, kRqQueues + (uint32_t)hq * 8);   // runq_links is the first field of a thread
 			if (head && strictBg(head) && boostAllow()) {
 				*reinterpret_cast<volatile bool *>((uint8_t *)processor + kProcMustIdle) = true;   // or thread_select spins
-				gSt[6]++;
+				gSt[9]++;
 				return nullptr;
 			}
 		}
@@ -257,25 +365,31 @@ static void *ctHook(void *processor, int priority, void *prev, int reason) {
 }
 static bool avHook(void *processor, void *thread, int reason) {   // sched_dualq_thread_avoid_processor
 	if (FunctionCast(avHook, gAvOrg)(processor, thread, reason)) return true;
-	if (gMode < 2 || !isPCpu(processor) || fld<void *>(thread, kThBoundProc) == processor || !strictBg(thread)) return false;
-	if (gMode >= 4) { if (!boostAllow()) return false; gSt[7]++; return true; }
-	for (uint64_t m = gEMask; m; m &= m - 1) {   // modes 2/3: only when an E-core is idle
-		void *e = gProcArray[__builtin_ctzll(m)];
-		if (e && fld<int>(e, kProcState) == 4) { gSt[7]++; return true; }
+	if (gMode < 2 || fld<void *>(thread, kThBoundProc) == processor || !strictBg(thread)) return false;
+	const uint32_t pid = cpuIdOf(processor);
+	if (gMode >= 4) {
+		if (isInMask(strictMask(), pid)) return false;   // mode 4 allows E + LP-E, mode 5 only LP-E
+		if (!boostAllow()) return false; gSt[10]++; return true;
 	}
+	if (!isInMask(gPMask, pid)) return false;
+	if (idleCpuIn(effMask(), fld<void *>(processor, kProcPset))) { gSt[10]++; return true; }   // modes 2/3: only when an E-class core is idle in the same pset
 	return false;
 }
 
 // ---- hw.perflevel
 static volatile int gPerfOn = 2;   // 0 off, 1 all, 2 all but machdep.cpu totals (default: About This Mac maps machdep.cpu.core_count + SMBIOS type to a marketing name, 10 cores -> "Xeon W 10-Core"), 3 all but hw.physicalcpu
-static uint32_t gTyLog[2] {}, gTyPhys[2] {}, gTyL2Share[2] {}, gTyCache[2][4] {};
+static uint32_t gTyLog[3] {}, gTyPhys[3] {}, gTyL2Share[3] {}, gTyCache[3][4] {};
+static bool gPerf2On = false;   // hw.perflevel2 (LP-E) node created at runtime
+static constexpr int kCtlFlagPermanent = 0x00200000;   // CTLFLAG_PERMANENT (XNU_KERNEL_PRIVATE only)
+static sysctl_oid_list gPerf2Kids;
+static sysctl_oid gPerf2Node, gPerf2Oids[16];
 static sysctl_handler_t gHwGeneric = nullptr;
 static constexpr int kHwNPerf = 10 | (1 << 30), kHwPerfFlag = 1 << 29;   // HW_NPERFLEVELS, CTLHW_PERFLEVEL (kern_mib.c)
 static int perfHandler SYSCTL_HANDLER_ARGS {
 	if (!gPerfOn) return gHwGeneric(oidp, arg1, arg2, req);
-	if (arg2 == kHwNPerf) return sysctl_handle_int(oidp, nullptr, 2, req);
+	if (arg2 == kHwNPerf) return sysctl_handle_int(oidp, nullptr, gPerf2On ? 3 : 2, req);
 	if (!(arg2 & kHwPerfFlag)) return gHwGeneric(oidp, arg1, arg2, req);
-	const int t = (int)(intptr_t)arg1 == 1 ? 1 : 0;
+	const int t = (int)(intptr_t)arg1 >= 0 && (int)(intptr_t)arg1 <= 2 ? (int)(intptr_t)arg1 : 0;
 	int v;
 	switch (arg2 & 0xff) {
 	case 11: case 12: v = (int)gTyPhys[t]; break;          // physicalcpu(_max)
@@ -285,8 +399,8 @@ static int perfHandler SYSCTL_HANDLER_ARGS {
 	case 17: v = (int)gTyCache[t][2]; break;               // l2cachesize
 	case 18: v = (int)gTyL2Share[t]; break;                // cpusperl2
 	case 19: v = (int)gTyCache[t][3]; break;               // l3cachesize
-	case 20: v = (int)(gTyLog[0] + gTyLog[1]); break;      // cpusperl3
-	case 21: { char nm[16]; strlcpy(nm, t ? "Efficiency" : "Performance", sizeof(nm)); return sysctl_handle_string(oidp, nm, 0, req); }
+	case 20: v = (int)(gTyLog[0] + gTyLog[1] + gTyLog[2]); break;      // cpusperl3
+	case 21: { char nm[16]; strlcpy(nm, t == 0 ? "Performance" : t == 1 ? "Efficiency" : "Low Power", sizeof(nm)); return sysctl_handle_string(oidp, nm, 0, req); }
 	default: return gHwGeneric(oidp, arg1, arg2, req);
 	}
 	return sysctl_handle_int(oidp, nullptr, v, req);
@@ -305,7 +419,7 @@ static int topoHandler SYSCTL_HANDLER_ARGS {
 		if (gTopoOid[i] != oidp) continue;
 		const bool isHw = gTopoKind[i] == kTopoPhys;
 		if (!gPerfOn || (gPerfOn == 2 && !isHw) || (gPerfOn == 3 && isHw)) return gTopoOrg[i](oidp, arg1, arg2, req);
-		const int v = gTopoKind[i] == kTopoLogical ? (int)(gTyLog[0] + gTyLog[1]) : (int)(gTyPhys[0] + gTyPhys[1]);
+		const int v = gTopoKind[i] == kTopoLogical ? (int)(gTyLog[0] + gTyLog[1] + gTyLog[2]) : (int)(gTyPhys[0] + gTyPhys[1] + gTyPhys[2]);
 		return sysctl_handle_int(oidp, nullptr, v, req);
 	}
 	return EINVAL;
@@ -319,7 +433,7 @@ static int topoHandler SYSCTL_HANDLER_ARGS {
 // the averages read up to one logical CPU low.
 static thread_call_t gOccTc = nullptr;
 static volatile uint64_t gOccEnd = 0;   // mach_absolute_time deadline, 0 = off
-static uint64_t gOcc[5] {};             // samples, busy P physical cores, P cores with both HT threads busy, busy E-cores, samples with an idle E while an HT pair is busy
+static uint64_t gOcc[6] {};             // samples, busy P physical cores, P cores with both HT threads busy, busy E-cores, busy LP-E cores, samples with an idle E-class core while an HT pair is busy
 static void occSample() {
 	const int self = gCpuNumber();
 	auto busy = [self](uint32_t i) {
@@ -328,7 +442,7 @@ static void occSample() {
 		const int st = fld<int>(p, kProcState);
 		return st == 5 || st == 6;   // DISPATCHING, RUNNING
 	};
-	uint64_t pBusy = 0, pBoth = 0, eBusy = 0, eIdle = 0;
+	uint64_t pBusy = 0, pBoth = 0, eBusy = 0, eIdle = 0, lBusy = 0, lIdle = 0;
 	const uint64_t phys = gSmtAware ? gPPrimMask : gPMask;   // without HT pairs every P CPU is its own core
 	for (uint64_t m = phys; m; m &= m - 1) {
 		const uint32_t i = (uint32_t)__builtin_ctzll(m);
@@ -346,8 +460,13 @@ static void occSample() {
 		if (busy(i)) eBusy++;
 		else if ((int)i != self) eIdle++;
 	}
-	gOcc[0]++; gOcc[1] += pBusy; gOcc[2] += pBoth; gOcc[3] += eBusy;
-	if (eIdle && pBoth) gOcc[4]++;
+	for (uint64_t m = gLpeMask; m; m &= m - 1) {
+		const uint32_t i = (uint32_t)__builtin_ctzll(m);
+		if (busy(i)) lBusy++;
+		else if ((int)i != self) lIdle++;
+	}
+	gOcc[0]++; gOcc[1] += pBusy; gOcc[2] += pBoth; gOcc[3] += eBusy; gOcc[4] += lBusy;
+	if ((eIdle || lIdle) && pBoth) gOcc[5]++;
 }
 static void occTick(thread_call_param_t, thread_call_param_t) {
 	const uint64_t end = gOccEnd;
@@ -361,8 +480,7 @@ static int modeSysctl SYSCTL_HANDLER_ARGS {
 	int v = gMode; const int e = sysctl_handle_int(oidp, &v, 0, req);
 	if (!e && req->newptr) {
 		if (gState != 1) return EINVAL;
-		gMode = v < 0 ? 0 : v > 4 ? 4 : v;
-		if (gMode == 4 && !gStrictOk) gMode = 3;
+		gMode = fixMode(v);
 		hcLog("mode %d", gMode);
 	}
 	return e;
@@ -377,9 +495,9 @@ static int statSysctl SYSCTL_HANDLER_ARGS {
 		for (size_t i = 0; i < n && in[i] >= '0' && in[i] <= '9' && secs < 3600; i++) secs = secs * 10 + (uint32_t)(in[i] - '0');
 		if (secs > 3600) secs = 3600;
 		gOccEnd = 0;
-		for (int i = 0; i < 10; i++) gSt[i] = 0;
+		for (int i = 0; i < 13; i++) gSt[i] = 0;
 		for (int i = 0; i < 3; i++) gSmtSt[i] = 0;
-		for (int i = 0; i < 5; i++) gOcc[i] = 0;
+		for (int i = 0; i < 6; i++) gOcc[i] = 0;
 		if (secs && gOccTc && gState == 1) {
 			uint64_t end; clock_interval_to_deadline(secs, kSecondScale, &end);
 			gOccEnd = end;
@@ -387,16 +505,19 @@ static int statSysctl SYSCTL_HANDLER_ARGS {
 		}
 		return 0;
 	}
-	char s[512];
-	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx off %s | bg E/P %llu/%llu | fg P/E %llu/%llu | utility E/P %llu/%llu | moved %llu | strict refused %llu swapped %llu boost %llu | smt prim %llu sec-free %llu sec-cont %llu",
+	char s[1024];
+	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx LPE 0x%llx off %s | bg LPE/E/P %llu/%llu/%llu | fg P/E/LPE %llu/%llu/%llu | utility LPE/E/P %llu/%llu/%llu | moved %llu | strict refused %llu swapped %llu boost %llu | smt prim %llu sec-free %llu sec-cont %llu",
 	         gState, gStrictOk ? " strict-ok" : "", gSmtAware ? (gSmtOn ? " smt" : " smt-off") : "", gTput ? " tput" : "",
-	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gOffResolved || gStrictResolved ? "sig" : "tab", gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[7], gSt[6], gSt[8], gSt[9], gSmtSt[0], gSmtSt[1], gSmtSt[2]);
+	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gLpeMask, gOffResolved || gStrictResolved ? "sig" : "tab",
+	         gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[6], gSt[7], gSt[8], gSt[10], gSt[9], gSt[11], gSt[12],
+	         gSmtSt[0], gSmtSt[1], gSmtSt[2]);
 	if (const uint64_t ns = gOcc[0]; ns && len > 0 && (size_t)len < sizeof(s)) {
 		auto avg = [ns](uint64_t v) { return v * 100 / ns; };   // hundredths of a core
-		const uint64_t p = avg(gOcc[1]), h = avg(gOcc[2]), e = avg(gOcc[3]), w = gOcc[4] * 100 / ns;
-		snprintf(s + len, sizeof(s) - (size_t)len, " | occ%s %llu smp: P %llu.%02llu/%u (HT pair %llu.%02llu) E %llu.%02llu/%u, E idle while HT pair busy %llu%%",
+		const uint64_t p = avg(gOcc[1]), h = avg(gOcc[2]), e = avg(gOcc[3]), l = avg(gOcc[4]), w = gOcc[5] * 100 / ns;
+		snprintf(s + len, sizeof(s) - (size_t)len, " | occ%s %llu smp: P %llu.%02llu/%u (HT pair %llu.%02llu) E %llu.%02llu/%u LPE %llu.%02llu/%u, E-class idle while HT pair busy %llu%%",
 		         gOccEnd ? " running" : "", ns, p / 100, p % 100, (unsigned)__builtin_popcountll(gSmtAware ? gPPrimMask : gPMask),
-		         h / 100, h % 100, e / 100, e % 100, (unsigned)__builtin_popcountll(gEMask), w);
+		         h / 100, h % 100, e / 100, e % 100, (unsigned)__builtin_popcountll(gEMask),
+		         l / 100, l % 100, (unsigned)__builtin_popcountll(gLpeMask), w);
 	}
 	return sysctl_handle_string(oidp, s, 0, req);
 }
@@ -420,7 +541,8 @@ static int boostSysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, hc_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, boostSysctl, "I", "");
 static int selftestSysctl SYSCTL_HANDLER_ARGS {   // consistency of what was installed, without touching the scheduler
 	char s[320];
-	int ok = gState == 1 && gPMask && gEMask && !(gPMask & gEMask) && kMigOff == kPrefOff + 8 && kSchedPriOff && kProcPrimary;
+	int ok = gState == 1 && gPMask && effMask() && !(gPMask & gEMask) && !(gPMask & gLpeMask) && !(gEMask & gLpeMask) &&
+	         kMigOff == kPrefOff + 8 && kSchedPriOff && kProcPrimary;
 	for (uint64_t m = gPSecMask; m && ok; m &= m - 1) if (!((gPPrimMask >> gSib[__builtin_ctzll(m)]) & 1)) ok = 0;
 	if (gPPrimMask & gPSecMask) ok = 0;
 	snprintf(s, sizeof(s), "%s state %u choose %s pref 0x%x mig 0x%x pri 0x%x prim 0x%x | strict %s%s pset 0x%x mainrq 0x%x boundrq 0x%x rq 0x%x/0x%x mustidle 0x%x boundproc 0x%x",
@@ -455,10 +577,7 @@ static void pwrCheck() {
 	const int ac = conn->isTrue() ? 1 : 0;
 	if (ac == gLastAC) return;
 	gLastAC = ac;
-	int m = ac ? gAcMode : gBatMode;
-	m = m < 0 ? 0 : m > 4 ? 4 : m;
-	if (m == 4 && !gStrictOk) m = 3;
-	gMode = m;
+	gMode = fixMode(ac ? gAcMode : gBatMode);
 	hcLog("power %s -> mode %d", ac ? "AC" : "battery", gMode);
 }
 static void pwrTick(thread_call_param_t, thread_call_param_t) {
@@ -475,7 +594,7 @@ static int powerSysctl SYSCTL_HANDLER_ARGS {
 		if (buf[0] == '0' && (buf[1] == 0 || buf[1] == '\n')) {
 			gPowerAuto = false;
 			hcLog("power auto off");
-		} else if (sscanf(buf, "%d,%d", &b, &a) == 2 && b >= 0 && b <= 4 && a >= 0 && a <= 4) {
+		} else if (sscanf(buf, "%d,%d", &b, &a) == 2 && b >= 0 && b <= 5 && a >= 0 && a <= 5) {
 			gBatMode = b; gAcMode = a; gLastAC = -1; gPowerAuto = true;
 			hcLog("power auto bat=%d ac=%d", gBatMode, gAcMode);
 			pwrCheck();
@@ -734,7 +853,7 @@ static void dtLabel(thread_call_param_t, thread_call_param_t) {
 				apic = apic * 16 + v;
 			}
 			for (uint32_t n = 0; ok && n < 64; n++)
-				if ((((gPMask | gEMask) >> n) & 1) && gApic[n] == apic) { cpu = (int)n; break; }
+				if ((((gPMask | gEMask | gLpeMask) >> n) & 1) && gApic[n] == apic) { cpu = (int)n; break; }
 		}
 		if (cpu >= 0) {
 			if (auto ct = OSData::withBytes((gPMask >> cpu) & 1 ? "P" : "E", 2)) { c->setProperty("cluster-type", ct); ct->release(); }
@@ -767,8 +886,10 @@ static void perfInstall(KernelPatcher &patcher) {
 	if (checkKernelArgument("-hcperfoff")) return;
 	int pv;
 	if (PE_parse_boot_argn("hcperf", &pv, sizeof(pv)) && pv >= 0 && pv <= 3) gPerfOn = pv;
-	for (int t = 0; t < 2; t++) {
-		const uint64_t m = t == 0 ? gPMask : gEMask;
+	const bool lpeTier = gLpeMask != 0;
+	const uint64_t masks[3] = {gPMask, lpeTier ? gEMask : effMask(), gLpeMask};
+	for (int t = 0; t < (lpeTier ? 3 : 2); t++) {
+		const uint64_t m = masks[t];
 		uint32_t cores[64], l2s[64], nc = 0, nl = 0;
 		for (uint32_t i = 0; i < 64; i++) {
 			if (!((m >> i) & 1)) continue;
@@ -784,6 +905,7 @@ static void perfInstall(KernelPatcher &patcher) {
 		gTyL2Share[t] = nl ? gTyLog[t] / nl : 1;
 	}
 	if (!gTyLog[0] || !gTyLog[1] || !gTyPhys[0] || !gTyPhys[1] || !gTyCache[0][1] || !gTyCache[1][1]) { hcLog("perflevel: incomplete topology"); return; }
+	if (lpeTier && (!gTyLog[2] || !gTyPhys[2] || !gTyCache[2][1])) { hcLog("perflevel: incomplete LP-E topology"); return; }
 	auto root = reinterpret_cast<sysctl_oid_list *>(patcher.solveSymbol(KernelPatcher::KernelID, "_sysctl__children")); patcher.clearError();
 	sysctl_oid *hw = oidFind(root, "hw");
 	if (!hw || (hw->oid_kind & CTLTYPE) != CTLTYPE_NODE) { hcLog("perflevel: hw node not found"); return; }
@@ -826,11 +948,45 @@ static void perfInstall(KernelPatcher &patcher) {
 	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) { hcLog("perflevel: kernel write denied"); return; }
 	for (int i = 0; i < nt; i++) todo[i]->oid_handler = perfHandler;
 	for (int i = 0; i < ntp; i++) gTopoOid[i]->oid_handler = topoHandler;
+	if (lpeTier) {
+		// The kernel statically registers only hw.perflevel0/1. Add hw.perflevel2 for the LP-E tier by cloning
+		// the perflevel1 node and its children with arg1 = 2 (the hw list is not extensible, hence kernel writing).
+		int n2 = 0;
+		for (sysctl_oid *o = SLIST_FIRST(static_cast<sysctl_oid_list *>(pl[1]->oid_arg1)); o && n2 < 16; o = SLIST_NEXT(o, oid_link)) {
+			gPerf2Oids[n2] = *o;
+			gPerf2Oids[n2].oid_parent = &gPerf2Kids;
+			gPerf2Oids[n2].oid_link.sle_next = nullptr;
+			gPerf2Oids[n2].oid_number = OID_AUTO;
+			gPerf2Oids[n2].oid_kind &= ~kCtlFlagPermanent;
+			gPerf2Oids[n2].oid_arg1 = (void *)2;
+			gPerf2Oids[n2].oid_refcnt = 0;
+			n2++;
+		}
+		gPerf2Kids.slh_first = nullptr;
+		gPerf2Node = *pl[1];
+		gPerf2Node.oid_parent = hwl;
+		gPerf2Node.oid_link.sle_next = nullptr;
+		gPerf2Node.oid_number = OID_AUTO;
+		gPerf2Node.oid_kind &= ~kCtlFlagPermanent;
+		gPerf2Node.oid_arg1 = &gPerf2Kids;
+		gPerf2Node.oid_arg2 = 0;
+		gPerf2Node.oid_name = "perflevel2";
+		gPerf2Node.oid_refcnt = 0;
+		if (n2 > 0) {
+			for (int i = 0; i < n2; i++) sysctl_register_oid(&gPerf2Oids[i]);
+			sysctl_register_oid(&gPerf2Node);
+			gPerf2On = true;
+		}
+	}
 	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
 	sysctl_register_oid(&sysctl__debug_hc_perf);
-	hcLog("topology: %d totals -> %u cores / %u threads", ntp, gTyPhys[0] + gTyPhys[1], gTyLog[0] + gTyLog[1]);
-	hcLog("perflevel: %d nodes; P %u log/%u phys L1d %u L2 %u x%u, E %u log/%u phys L1d %u L2 %u x%u", nt,
-	      gTyLog[0], gTyPhys[0], gTyCache[0][1], gTyCache[0][2], gTyL2Share[0], gTyLog[1], gTyPhys[1], gTyCache[1][1], gTyCache[1][2], gTyL2Share[1]);
+	hcLog("topology: %d totals -> %u cores / %u threads", ntp, gTyPhys[0] + gTyPhys[1] + gTyPhys[2], gTyLog[0] + gTyLog[1] + gTyLog[2]);
+	hcLog("perflevel: %d nodes%s; P %u log/%u phys L1d %u L2 %u x%u, E %u log/%u phys L1d %u L2 %u x%u%s",
+	      nt, gPerf2On ? " + perflevel2" : "", gTyLog[0], gTyPhys[0], gTyCache[0][1], gTyCache[0][2], gTyL2Share[0],
+	      gTyLog[1], gTyPhys[1], gTyCache[1][1], gTyCache[1][2], gTyL2Share[1],
+	      gPerf2On ? "" : " (no LP-E)");
+	if (gPerf2On)
+		hcLog("perflevel2: LP-E %u log/%u phys L1d %u L2 %u x%u", gTyLog[2], gTyPhys[2], gTyCache[2][1], gTyCache[2][2], gTyL2Share[2]);
 }
 
 static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
@@ -850,7 +1006,7 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 		gState = 3; hcLog("scheduler: choose_processor_smt differs from the 25G332/25G342 table (-hcnoresolve), not hooked"); return;
 	}
 	// the masks only act on SMT primaries: E-cores reported as SMT siblings (CpuTopologyRebuild default) defeat them
-	for (uint64_t m = gEMask; m; m &= m - 1) {
+	for (uint64_t m = effMask(); m; m &= m - 1) {
 		void *p = gProcArray[__builtin_ctzll(m)];
 		if (p && fld<void *>(p, kProcPrimary) != p) { gState = 6; hcLog("scheduler: E-core cpu %d is an SMT secondary (CpuTopologyRebuild?), not hooked", __builtin_ctzll(m)); return; }
 	}
@@ -874,6 +1030,27 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 	KernelPatcher::RouteRequest chReq(nullptr, chHook, gChOrg);
 	chReq.from = fn;
 	if (!patcher.routeMultiple(KernelPatcher::KernelID, &chReq, 1)) { gChOrg = 0; gState = 5; patcher.clearError(); hcLog("scheduler: route failed"); return; }
+	// with LP-E present, steer the starting pset by QoS class so threads do not stick to the pset of their last CPU
+	if (gLpeMask) {
+		auto stFn = patcher.solveSymbol(KernelPatcher::KernelID, "_choose_starting_pset"); patcher.clearError();
+		static const uint8_t stPro[] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56};
+		bool stOk = stFn && hasBytes(stFn, sizeof(stPro), stPro, sizeof(stPro));
+		if (stOk) {
+			const auto *p = reinterpret_cast<const uint8_t *>(stFn);
+			stOk = false;
+			for (size_t i = 0; i + 12 <= 0x40; i++)
+				if (p[i] == 0x48 && p[i + 1] == 0x8b && p[i + 2] == 0x86 && p[i + 7] == 0x48 && p[i + 8] == 0x85 && p[i + 9] == 0xc0) {
+					const uint32_t v = readDisp(p + i + 3, 4);
+					if (v >= 0x100 && v < 0x1000 && !(v & 7)) { kThAffinityOff = v; stOk = true; break; }
+				}
+		}
+		if (stOk) {
+			KernelPatcher::RouteRequest stReq(nullptr, stHook, gStOrg);
+			stReq.from = stFn;
+			if (!patcher.routeMultiple(KernelPatcher::KernelID, &stReq, 1)) { gStOrg = 0; patcher.clearError(); hcLog("scheduler: starting_pset route failed"); }
+			else hcLog("scheduler: starting_pset hooked, affinity off 0x%x", kThAffinityOff);
+		} else hcLog("scheduler: choose_starting_pset signature differs, pset steering off");
+	}
 	// strict mode: choose_thread (+0x30) and thread_avoid_processor (+0xf0) of the dualq table; choose_processor (+0x58)
 	// pointing at choose_processor_smt confirms the table layout. Both are static and called directly (devirtualized),
 	// so the function bodies are routed.
@@ -904,8 +1081,7 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 	} else patcher.clearError();
 	if (!gStrictOk) hcLog("scheduler: strict mode unavailable (table/signature/route)");
 	int m = 2;
-	if (PE_parse_boot_argn("hcmode", &m, sizeof(m))) m = m < 0 ? 0 : m > 4 ? 4 : m;
-	if (m == 4 && !gStrictOk) m = 3;
+	if (PE_parse_boot_argn("hcmode", &m, sizeof(m))) m = fixMode(m);
 	if (checkKernelArgument("-hctput")) gTput = 1;
 	int boost = 0;
 	if (PE_parse_boot_argn("hcboost", &boost, sizeof(boost)) && boost > 0) gBoostThresh = (uint32_t)(boost > 4096 ? 4096 : boost);
@@ -914,7 +1090,8 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 	gMode = m;   // published last: every hook and global above is in place
 	gState = 1;
 	if (gSmtAware) { sysctl_register_oid(&sysctl__debug_hc_smt); sysctl_register_oid(&sysctl__debug_hc_tput); }
-	hcLog("scheduler: hooked, mode %d%s%s", gMode, gStrictOk ? ", strict available" : "", gSmtAware ? ", SMT aware" : "");
+	hcLog("scheduler: hooked, mode %d%s%s%s", gMode, gStrictOk ? ", strict available" : "", gSmtAware ? ", SMT aware" : "", gStOrg ? ", pset steering" : "");
+	// mode 5 needs LP-E; the mode is already degraded by fixMode() at install time
 }
 
 static void hcInstall(KernelPatcher &patcher) {
@@ -940,10 +1117,13 @@ static void hcInstall(KernelPatcher &patcher) {
 		if (!gProcArray[i]) continue;
 		if (fld<uint32_t>(gProcArray[i], kCpuIdOff) != i) { gState = 3; hcLog("processor_array[%u].cpu_id differs: kernel layout unknown", i); return; }
 		if (gCoreType[i] == 0x40) gPMask |= 1ULL << i;
-		else if (gCoreType[i] == 0x20) gEMask |= 1ULL << i;
+		else if (gCoreType[i] == 0x20) {          // Atom: LP-E has no L3 cache (CPUID.4.3 EAX == 0)
+			if (gHasL3[i]) gEMask |= 1ULL << i;
+			else gLpeMask |= 1ULL << i;
+		}
 	}
-	if (!gPMask || !gEMask) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx, need both", gPMask, gEMask); return; }
-	hcLog("CPUs: P 0x%llx E 0x%llx", gPMask, gEMask);
+	if (!gPMask || !effMask()) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx LPE 0x%llx, need P and E", gPMask, gEMask, gLpeMask); return; }
+	hcLog("CPUs: P 0x%llx E 0x%llx LPE 0x%llx%s", gPMask, gEMask, gLpeMask, gLpeMask ? "" : " (no LP-E online: two tiers)");
 	schedInstall(patcher, fn);
 	perfInstall(patcher);
 	labelInstall();
@@ -951,7 +1131,7 @@ static void hcInstall(KernelPatcher &patcher) {
 	char pw[16] {};
 	if (PE_parse_boot_argn("hcpower", pw, sizeof(pw))) {
 		int pb, pa;
-		if (sscanf(pw, "%d,%d", &pb, &pa) == 2 && pb >= 0 && pb <= 4 && pa >= 0 && pa <= 4) {
+		if (sscanf(pw, "%d,%d", &pb, &pa) == 2 && pb >= 0 && pb <= 5 && pa >= 0 && pa <= 5) {
 			gBatMode = pb; gAcMode = pa; gPowerAuto = true;
 			hcLog("power auto: bat=%d ac=%d", gBatMode, gAcMode);
 		}

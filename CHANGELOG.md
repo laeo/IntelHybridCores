@@ -3,6 +3,35 @@
 All notable changes to IntelHybridCores. Kernel offsets come from xnu-12377; each hook is installed only if the kernel
 instructions match byte for byte.
 
+## [0.6.0] - 2026-12-23
+
+### Added
+- **LP-E tier (Panther Lake).** Atom cores (CPUID leaf `0x1A` type `0x20`) **without an L3 cache** (CPUID leaf 4
+  subleaf 3 `EAX == 0`, the Linux `hybrid_has_l3` / OpenBSD rule) are kept apart from E cores as their own `LPE` mask.
+  With LP-E online: `MAINTENANCE` (QoS 1) always prefers **LP-E → E → P**; normal `BACKGROUND` (QoS 2) and `UTILITY`
+  (QoS 3 in modes ≥ 3) prefer **E → P → LP-E** (boot and ordinary background stay on E, not the slow LP-E island);
+  foreground prefers **P → E → LP-E** (contended P HT siblings last). Low-power modes 4/5 prefer LP-E first (mode 4
+  keeps background strictly on E-class cores, mode 5 on LP-E only; `hcboost` guards both). A `choose_processor_smt`
+  post-check enforces the tier order among idle CPUs, and `_choose_starting_pset` is steered by class (respecting
+  realtime threads and explicit affinity sets). Every candidate is filtered to the returned processor's pset, and the
+  `thread->affinity_set` offset is read from the function bytes. All LP-E paths are behind `gLpeMask != 0`; without
+  LP-E the upstream two-tier masks, perflevel layout and hook set are unchanged.
+- **`hw.perflevel2` for LP-E.** The kernel statically registers only `perflevel0/1`; when LP-E is online the kext clones
+  the `perflevel1` node and its 11 children with `arg1 = 2`, registers `hw.perflevel2` under `hw` with kernel writing
+  enabled and makes `hw.nperflevels` return `3` (P "Performance", E "Efficiency", LP-E "Low Power"). Totals sum all
+  three levels. Without LP-E, `hw.nperflevels` stays `2` and level 1 covers the E cores. LP-E cores are labelled `'E'` in
+  Activity Monitor (its `'M'`/Optimized type is only accepted for Apple `hw.cpufamily` `0xf76c5b1a`).
+- `debug.hc_stat` reports the three masks (`P`, `E`, `LPE`), splits `bg`, `fg` and `utility` choices into
+  `LPE/E/P`, `P/E/LPE` and `LPE/E/P`, and the occupancy line adds LP-E busy averages. `tools/cpuuse.c` reads the three
+  masks and prints `P / E / LPE`.
+- Simplified Chinese documentation: `README.zh-CN.md` and `docs/DETAILS.zh-CN.md`, linked from the English and
+  Portuguese docs.
+
+### Changed
+- Modes 0–5: mode 5 adds background strictly on LP-E (degrades to mode 4 without LP-E); mode 4 selects among E + LP-E.
+  Without LP-E, `hw.perflevel1` covers the E cores and `hw.nperflevels` stays 2; `hw.physicalcpu` and the corrected
+  totals sum all available tiers.
+
 ## [0.5.1] - 2026-12-13
 
 ### Fixed

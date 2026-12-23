@@ -1,7 +1,7 @@
 # IntelHybridCores: detalhes
 
 A referência completa por trás do [LEIA-ME](../README.pt-BR.md): cada opção, como ler os contadores, as medições e como
-cada parte funciona no kernel (útil para levar a outra versão do macOS). Inglês: [DETAILS.md](DETAILS.md).
+cada parte funciona no kernel (útil para levar a outra versão do macOS). Inglês: [DETAILS.md](DETAILS.md). Chinês: [DETAILS.zh-CN.md](DETAILS.zh-CN.md).
 
 ## Opções em detalhe
 
@@ -95,3 +95,80 @@ O limite RAPL em MMIO fica em `MCHBAR + 0x59A0` (PL1 nos bits 14:0 com o bit 15 
 - **Endereço físico não é virtual.** Mapear o MCHBAR com `IOMemoryDescriptor::withAddressRange(pa, ..., kernel_task)` o trata como endereço virtual do kernel e dá panic na primeira leitura; use `withPhysicalAddress`.
 - **No zsh, `log` é um comando interno.** Para ler o log do sistema, use `/usr/bin/log show`.
 - O log de kexts injetados pelo OpenCore costuma não aparecer no `log show`; por isso o IntelHybridCores guarda as últimas mensagens em `sysctl debug.hc_log`.
+
+## Panther Lake / núcleos LP-E
+
+O Panther Lake adiciona núcleos E de baixo consumo (LP-E) numa ilha de baixo consumo separada (4P + 8E + 4LP-E no
+Core Ultra X7 358H). Tudo nesta seção é adicional ao comportamento P/E acima e fica atrás de `gLpeMask != 0`; sem
+LP-E online (por exemplo `cpus=12`) as máscaras originais de duas faixas, o layout de `hw.perflevel1` e o conjunto de
+ganchos rodam sem mudança.
+
+### Detecção
+Um núcleo Atom (CPUID folha `0x1A` tipo `0x20`) **sem cache L3** (CPUID folha 4 subfolha 3 `EAX == 0`) é LP-E; um
+Atom com entrada L3 é E. É a regra do Linux (`hybrid_has_l3`) e do OpenBSD (`identcpu.c`). No X7 358H com os 16 CPUs
+online, os índices seguem os ids APIC: P 0–3 (`0xf`), E 4–11 (`0xff0`), LP-E 12–15 (`0xf000`). CPUs offline nunca são
+sondados, então `cpus=12` produz `LPE 0x0` e o caminho de duas faixas.
+
+### Política de escalonamento
+Com LP-E online as faixas de QoS ficam:
+
+| QoS | Modos normais 1–3 | Modos de baixo consumo 4/5 |
+|---|---|---|
+| `MAINTENANCE` (1) | LP-E → E → P | LP-E → E → P |
+| `BACKGROUND` (2), `UTILITY` (3) em modos ≥ 3 | E → P → LP-E | LP-E → E → P |
+| primeiro plano (unspecified/legacy/user-initiated/user-interactive) | P → E → LP-E | P → E → LP-E |
+
+O modo 4 mantém o fundo estritamente em núcleos classe E (E + LP-E); o modo 5 só em LP-E (exige LP-E, cai para 4). A
+proteção `hcboost` cobre ambos. Manter o fundo normal em E evita pôr daemons de boot e fundo comum nos LP-E mais
+lentos; os LP-E ficam para manutenção e modos explícitos de baixo consumo. Diferente do EAS do Linux (`intel_pstate`
+`hybrid_get_cost`), que carrega LPE primeiro para trabalho leve por ter modelo de capacidade/energia; o OpenBSD
+bloqueia LP-E por padrão (`sched_blockcpu`).
+
+O `chHook` preenche as duas máscaras do `choose_processor_smt` por pset: classe 1 recebe `pref = LP-E`, `mig = P | E`
+para `MAINTENANCE` ou modos 4/5, ou `pref = E`, `mig = LP-E` para fundo/utility normal; primeiro plano recebe
+`pref = P`, `mig = E | LP-E` (mais irmãs P de HT disputadas e throughput como antes). Uma conferência depois da
+chamada corrige a dica ociosa do último CPU para a ordem exata das faixas.
+
+### Processor sets e pset inicial
+O XNU cria um pset por objeto de cache LLC. No Panther Lake os núcleos P+E no die 0 dividem um objeto LLC e os LP-E no
+die 1 ganham outro, então P+E e LP-E ficam em psets separados. O `choose_processor_smt` varre todos os psets e devolve
+um processador que pode pertencer a outro pset que `starting_pset`, com o lock do pset do processador **devolvido**
+preso. Por isso a conferência ociosa e o `bestEffCpu` filtram candidatos por `fld(r, kProcPset)` (nunca pelo pset
+inicial), e o `avHook` usa o pset do processador atual; devolver um processador sem o lock do seu pset corrompe o
+escalonador (panic de ticket lock em `thread_setrun`).
+
+O `choose_starting_pset` normalmente começa a thread no pset do último CPU, o que prendia uma thread de primeiro plano
+que caísse em LP-E lá mesmo com núcleos P livres. O kext engancha `_choose_starting_pset` quando há LP-E (prólogo
+verificado; o offset de `thread->affinity_set` é lido dos bytes `48 8b 86 <disp32> ... 48 85 c0`, `0x570` no
+25G342): classe 2 começa no pset P/P+E; classe 1 no pset LP-E para `MAINTENANCE` e modos 4/5, e no pset E nos demais.
+Threads de tempo real, `affinity_set != NULL` e sistemas sem LP-E ficam como estão. É só uma preferência: o
+`choose_processor_smt` ainda percorre `next_pset` quando o primeiro pset não tem candidato.
+
+### perflevel2 e rótulos
+O kernel registra estaticamente só `hw.perflevel0` e `hw.perflevel1`; não existe nó `perflevel2` nem em Apple Silicon.
+Com LP-E online o kext clona o nó `perflevel1` e seus 11 filhos com `arg1 = 2`, limpa `CTLFLAG_PERMANENT`, registra
+sob `hw` com `MachInfo::setKernelWriting` ligado (o nó `hw` não é extensível) e faz `hw.nperflevels` devolver `3`:
+nível 0 = P "Performance", nível 1 = E "Efficiency", nível 2 = LP-E "Low Power". Os totais (`hw.physicalcpu(_max)` e
+totais corrigidos de `machdep.cpu`) somam os três níveis. Sem LP-E o layout de dois níveis fica igual.
+
+O Histórico da CPU do Monitor de Atividade não usa perflevels: ele lê o primeiro byte de `cluster-type` em
+`IODeviceTree:/cpus`: `'P'` → Desempenho, `'E'` → Eficiência, `'M'` → terceiro tipo, que esta versão do macOS só aceita
+para `hw.cpufamily` Apple `0xf76c5b1a` (senão registra `### Unsupported configuration!!`). Por isso os LP-E levam o
+rótulo `'E'`. O kext não falsifica `hw.cpufamily`: ele é lido pelo Rosetta, dyld e muitos apps, e o rótulo resultante
+seria "Optimized", não LP-E.
+
+### Resultados de teste (Core Ultra X7 358H, macOS 26.7.3 / 25G342, kext 0.6.0)
+4P + 8E + 4LP-E, 16 CPUs lógicas online, `P 0xf E 0xff0 LPE 0xf000`, `hw.nperflevels=3`,
+`hw.perflevel0/1/2.physicalcpu = 4 / 8 / 4`, `hw.physicalcpu=16`.
+
+| Verificação | Resultado |
+|---|---|
+| `debug.hc_selftest` | `ok state 1`, `strict on`, `pset 0x28`, `boundproc 0x4b0` etc. |
+| `debug.hc_log` | `CPUs: P 0xf E 0xff0 LPE 0xf000`; `starting_pset hooked, affinity off 0x570`; `scheduler: hooked, mode 2, strict available, pset steering`; `perflevel: 23 nodes + perflevel2`; `perflevel2: LP-E 4 log/4 phys L1d 32768 L2 4194304 x4` |
+| Ocioso 8 s, modo 2 na tomada (contadores zerados) | `fg P/E/LPE = 12280/2234/311` (83% / 15% / 2%); `bg LPE/E/P = 30/628/45` (~89% E); `occ ... P 0.72/4 E 0.14/8 LPE 0.02/4`; `tools/cpuuse.c` acompanha a carga |
+| Carga total (`rustc`, ~14 núcleos) | 16 CPUs entre 91–99%; `P 373%/400%`, `E 745%/800%`, `LPE 396%/400%`; primeiro plano transborda P/E com ~6% LP-E |
+| Boot verboso | fundo E-first mantém daemons de boot no E; a política LP-E-first anterior era ~0,2–0,5 s mais lenta até o WindowServer que `cpus=12` e foi substituída |
+
+Notas de teste: um travamento total durante a compilação de driver de iGPU não deixou log de panic e não teve relação
+com o escalonamento de CPU (a base estática `cpus=12` sem LP-E também foi usada para comparação); os LP-E ficam online com boot-args normais e
+somem com `cpus=12`.
